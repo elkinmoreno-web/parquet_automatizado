@@ -24,9 +24,20 @@ on:
         required: false
         default: ''
       retrasos_desde:
-        description: 'Rehacer los retrasos por pedido (uber_retrasos_pedido) desde esta fecha AAAA-MM-DD: baja todos los LATE_TRIPS y el último TRIPS_DATA de cada día con fecha en el nombre desde ese día (vacío = no; 2026-10-13 una vez para rellenar del 12/10 en adelante)'
+        description: 'Rehacer los retrasos por pedido (uber_retrasos_pedido) desde esta fecha AAAA-MM-DD: baja todos los LATE_TRIPS y el último TRIPS_DATA de cada día con fecha en el nombre desde ese día (vacío = no; 2026-10-13 una vez para rellenar del 12/10 en adelante). Solo España'
         required: false
         default: ''
+      paises:
+        description: 'Qué cuentas de Uber se procesan'
+        required: false
+        default: 'ES y DE'
+        type: choice
+        options: ['ES y DE', 'ES', 'DE']
+      prueba:
+        description: 'Prueba: lo hace todo pero NO sube nada a Supabase ni a Drive (para comprobar un cambio antes de dejarlo en marcha)'
+        required: false
+        default: false
+        type: boolean
 
 # Dos ejecuciones a la vez corromperían el bronce: las dos lo bajan, cada una
 # le añade cosas distintas, y la última en subir pisa el trabajo de la otra.
@@ -37,20 +48,31 @@ concurrency:
 permissions:
   contents: read
 
-env:
-  DRIVE_BRONZE:        1WMsH1E6CRLcT1BgZ0voDpt62yf6m0vy_
-  DRIVE_COURIER:       1PNsRT6zCBmOFLqLqhvWqis68Ih0VpxyY
-  DRIVE_CONNECTIONS:   14jpv8c2nLlJwXH_CcYE2YdBxPA3lQif1
-  DRIVE_CANCELLATIONS: 1eT7lC1J86Zr3P7wX7S2Nm_IvE_wA-R2u
-  # Variables en Vivo del CRM: carpetas de Uber con los informes CANCEL, LATE_TRIPS y
-  # TRIPS_DATA (km por pedido). Vacías = no se bajan (el resto del pipeline no cambia).
-  DRIVE_CANCEL:        1-VkoE9_lCObLBGHtSJmBtoVBlz71_XTT
-  DRIVE_LATE_TRIPS:    1aWbyRAkXIiniXFqYf2NNjmjNvkxuDpcM
-  DRIVE_TRIPS:         1a4Ff78fWbnmLmpMSvb2ORXhIpHbOLJus
-
 jobs:
   run-pipeline:
+    # Una ejecución por cuenta de Uber, en paralelo: España (CLOSERLOGISTICS) y Alemania (Closer Go Germany).
+    # Mismo código; cada país lee sus carpetas de Drive y guarda su propio bronce y silver (sufijo _DE), y los
+    # dos suben a la misma tabla driver_daily_stats (cada rider tiene su UUID de Uber: no se pisan).
+    name: Pipeline ${{ matrix.pais }}
+    strategy:
+      fail-fast: false
+      matrix:
+        pais: ${{ fromJSON(inputs.paises == 'ES' && '["ES"]' || inputs.paises == 'DE' && '["DE"]' || '["ES","DE"]') }}
     runs-on: ubuntu-latest
+    env:
+      PAIS: ${{ matrix.pais }}
+      DRIVE_BRONZE: 1WMsH1E6CRLcT1BgZ0voDpt62yf6m0vy_
+      # España: carpetas de «CloserLogistics»; Alemania: las de la unidad de Uber Germany (1IoAQpxAQ1QYW0mrfgl0L_lhZC_YuMjuz).
+      DRIVE_COURIER:       ${{ matrix.pais == 'DE' && '1t4f1i9zLCjlpQDEZxbMxWnoDfTxT6kCV' || '1PNsRT6zCBmOFLqLqhvWqis68Ih0VpxyY' }}
+      DRIVE_CONNECTIONS:   ${{ matrix.pais == 'DE' && '18pW4a4MNKiY5YcZ7n2vCwTnoE2EXK-Dr' || '14jpv8c2nLlJwXH_CcYE2YdBxPA3lQif1' }}
+      DRIVE_CANCELLATIONS: ${{ matrix.pais == 'DE' && '1C6ntXRtsuIcqWCIrQu9ZIQnkwqnt2un3' || '1eT7lC1J86Zr3P7wX7S2Nm_IvE_wA-R2u' }}
+      # Variables en Vivo del CRM (solo España): carpetas de Uber con los informes CANCEL, LATE_TRIPS y
+      # TRIPS_DATA (km por pedido). Vacías = no se bajan (el resto del pipeline no cambia).
+      DRIVE_CANCEL:        ${{ matrix.pais == 'ES' && '1-VkoE9_lCObLBGHtSJmBtoVBlz71_XTT' || '' }}
+      DRIVE_LATE_TRIPS:    ${{ matrix.pais == 'ES' && '1aWbyRAkXIiniXFqYf2NNjmjNvkxuDpcM' || '' }}
+      DRIVE_TRIPS:         ${{ matrix.pais == 'ES' && '1a4Ff78fWbnmLmpMSvb2ORXhIpHbOLJus' || '' }}
+      # Bronce y silver propios de cada país, en la misma carpeta de Drive: bronze_daily_DE.parquet…
+      BRONZE_SUFFIX: ${{ matrix.pais == 'DE' && '_DE' || '' }}
     # Sin esto, un rclone colgado puede correr hasta 6 horas y quemar la cuota
     # del plan gratis sin que nadie se entere. El relleno de retrasos sube unas
     # 5 veces más filas de pedidos: ese tiene 60.
@@ -60,7 +82,7 @@ jobs:
       # Deja escrita la hora REAL de arranque en el resumen del run: es la
       # forma de medir cuánto se desvía en la práctica el cron de GitHub.
       - name: Hora real de arranque
-        run: echo "### Arranque · $(TZ=Europe/Madrid date '+%d/%m/%Y %H:%M:%S %Z')" >> "$GITHUB_STEP_SUMMARY"
+        run: echo "### $PAIS · arranque $(TZ=Europe/Madrid date '+%d/%m/%Y %H:%M:%S %Z')" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Descargar el código
         uses: actions/checkout@v4
@@ -129,22 +151,35 @@ jobs:
             echo "::error::retrasos_desde debe ser AAAA-MM-DD (vacío = no)"; exit 1
           fi
 
-          # El bronce se baja a la vez que los CSV: no dependen entre sí.
+          # El bronce se baja a la vez que los CSV: no dependen entre sí. Solo el de este país.
           rclone copy "gdrive:" datos_salida/ \
             --drive-root-folder-id "$DRIVE_BRONZE" \
-            --include "bronze_*.parquet" \
+            --include "bronze_daily${BRONZE_SUFFIX}.parquet" \
+            --include "bronze_connections${BRONZE_SUFFIX}.parquet" \
+            --include "bronze_rta${BRONZE_SUFFIX}.parquet" \
             --transfers 4 --checkers 8 --stats-one-line --stats 30s & pid_bronce=$!
+
+          bajar_desde_fecha () {
+            rclone copy "gdrive:" "$1/" --drive-root-folder-id "$2" \
+              --transfers 12 --checkers 12 --fast-list --max-age "${dias}d" --stats-one-line --stats 30s
+          }
 
           if [ -n "$REPROCESAR_DESDE" ]; then
             # todos los COURIER_DAILY desde esa fecha (el resto de carpetas, los 3 días de siempre)
             dias=$(( ( $(date +%s) - $(date -d "$REPROCESAR_DESDE" +%s) ) / 86400 + 2 ))
-            rclone copy "gdrive:" COURIER_DAILY/ --drive-root-folder-id "$DRIVE_COURIER" \
-              --transfers 12 --checkers 12 --fast-list --max-age "${dias}d" --stats-one-line --stats 30s & pid_courier=$!
+            bajar_desde_fecha COURIER_DAILY "$DRIVE_COURIER" & pid_courier=$!
           else
             bajar_csv COURIER_DAILY     "$DRIVE_COURIER"       & pid_courier=$!
           fi
-          bajar_csv CONNECTIONS       "$DRIVE_CONNECTIONS"   & pid_conn=$!
-          bajar_csv CANCELLATIONS_RTA "$DRIVE_CANCELLATIONS" & pid_rta=$!
+          if [ -n "$REPROCESAR_DESDE" ] && [ "$PAIS" = DE ]; then
+            # Alemania: para rellenar su histórico hacen falta también sus conexiones y cancelaciones de esos días
+            # (en España no: sus CONNECTIONS pesan ~90 MB cada una y el histórico ya está cargado).
+            bajar_desde_fecha CONNECTIONS       "$DRIVE_CONNECTIONS"   & pid_conn=$!
+            bajar_desde_fecha CANCELLATIONS_RTA "$DRIVE_CANCELLATIONS" & pid_rta=$!
+          else
+            bajar_csv CONNECTIONS       "$DRIVE_CONNECTIONS"   & pid_conn=$!
+            bajar_csv CANCELLATIONS_RTA "$DRIVE_CANCELLATIONS" & pid_rta=$!
+          fi
           pid_cancel=''; pid_late=''; pid_trips=''
           [ -n "$DRIVE_CANCEL" ]     && { bajar_csv CANCEL     "$DRIVE_CANCEL"     & pid_cancel=$!; }
           if [ -n "$RETRASOS_DESDE" ]; then
@@ -195,12 +230,15 @@ jobs:
           # workflow a mano con dias_supabase = 58 (no más: ver el input).
           SUPABASE_SYNC_DAYS: ${{ inputs.dias_supabase || '21' }}
           REPROCESAR_DAILY_DESDE: ${{ inputs.reprocesar_desde }}
+          SILVER_NAME: rides_silver${{ env.BRONZE_SUFFIX }}
+          SIN_SUPABASE: ${{ inputs.prueba && '1' || '' }}
 
       - name: Tamaño de la salida
         run: |
-          { echo "### Salida"; echo '```'; ls -lh datos_salida/; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          { echo "### Salida $PAIS"; echo '```'; ls -lh datos_salida/; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Subir bronce y resultado a Drive
+        if: ${{ !inputs.prueba }}
         run: |
           # --drive-chunk-size 128M: por defecto rclone sube a Drive en trozos de
           # 8 MB, lo que hace lentísimos los ficheros grandes (este paso tardaba
@@ -208,14 +246,16 @@ jobs:
           # RAM, de ahí bajar --transfers a 4 → 4 x 128 MB = 512 MB.
           rclone copy datos_salida/ "gdrive:" \
             --drive-root-folder-id "$DRIVE_BRONZE" \
-            --include "bronze_*.parquet" \
+            --include "bronze_daily${BRONZE_SUFFIX}.parquet" \
+            --include "bronze_connections${BRONZE_SUFFIX}.parquet" \
+            --include "bronze_rta${BRONZE_SUFFIX}.parquet" \
             --drive-chunk-size 128M --transfers 4 --checkers 8 \
             --stats-one-line --stats 30s -v
 
-          rclone copy datos_salida/rides_silver.parquet "gdrive:" \
+          rclone copy "datos_salida/rides_silver${BRONZE_SUFFIX}.parquet" "gdrive:" \
             --drive-root-folder-id "$DRIVE_BRONZE" \
             --drive-chunk-size 128M -v
 
       - name: Fin
         if: always()
-        run: echo "### Fin · $(TZ=Europe/Madrid date '+%H:%M:%S %Z')" >> "$GITHUB_STEP_SUMMARY"
+        run: echo "### $PAIS · fin $(TZ=Europe/Madrid date '+%H:%M:%S %Z')" >> "$GITHUB_STEP_SUMMARY"

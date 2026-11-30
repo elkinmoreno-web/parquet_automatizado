@@ -94,6 +94,16 @@ REPROCESS_WEEKS = 3
 # deriva de las filas guardadas, y debe cubrir de sobra la ventana de descarga.
 BRONZE_RETENTION_DAYS = int(os.environ.get('BRONZE_RETENTION_DAYS', '60'))
 
+# País de los informes que se procesan. 'ES' (por defecto) es la cuenta de Uber de España. 'DE' es la de
+# Alemania: mismos informes, en otra carpeta de Drive y con sus propios bronce y silver (BRONZE_SUFFIX y
+# SILVER_NAME). Sus filas van a la misma tabla driver_daily_stats (cada rider tiene su UUID de Uber, así que
+# no se pisan), pero no marca los días como cerrados en pipeline_cargas (esa marca es la de España y la usa el
+# aviso de TPH) ni sube eventos por pedido (Variables en Vivo es solo de España).
+PAIS = os.environ.get('PAIS', 'ES').strip().upper() or 'ES'
+
+# Prueba en local: SIN_SUPABASE=1 hace todo menos subir a Supabase (deja el parquet en OUTPUT_DIR).
+SIN_SUPABASE = os.environ.get('SIN_SUPABASE', '') == '1'
+
 # Hora de corte del día lógico (registros antes de esto → día anterior)
 LOGICAL_DAY_CUTOFF_HOUR = 2
 
@@ -105,14 +115,15 @@ DEBUG_UUID = os.environ.get('DEBUG_UUID', '').strip()
 
 # Patrones de archivo
 DAILY_PATTERN = re.compile(r'COURIER_DAILY.*\.csv$', re.IGNORECASE)
-CONN_PATTERN  = re.compile(r'connections.*\.csv$', re.IGNORECASE)
+# España: CONNECTIONS_CLOSERLOGISTICS_….csv; Alemania: export_connection_….csv (en singular).
+CONN_PATTERN  = re.compile(r'connection.*\.csv$', re.IGNORECASE)
 RTA_PATTERN   = re.compile(r'CANCELLATION.*\.csv$', re.IGNORECASE)
 
 WORK_STATES = ['open', 'enroute', 'ontrip']
 
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 print('=' * 64)
-print(f'Pipeline Closer — {PIPELINE_VERSION}')
+print(f'Pipeline Closer — {PIPELINE_VERSION} · país {PAIS}{" · SIN SUBIR A SUPABASE" if SIN_SUPABASE else ""}')
 print('=' * 64)
 
 
@@ -121,11 +132,14 @@ print('=' * 64)
 # =============================================================================
 
 def extract_ts(name):
-    """Extrae timestamp de un nombre tipo ..._20260601_163355.csv"""
-    m = re.search(r'(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})', name)
+    """
+    Extrae timestamp de un nombre tipo ..._20260601_163355.csv (España) o ..._20260601_1625.csv (Alemania, sin
+    segundos). Sin él, todos los ficheros de un día empatan y no se sabe cuál es el más reciente.
+    """
+    m = re.search(r'(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})?(?!\d)', name)
     if not m:
         return None
-    return datetime(*(int(x) for x in m.groups()))
+    return datetime(*(int(x or 0) for x in m.groups()))
 
 
 def detect_sep(path):
@@ -351,9 +365,12 @@ def parse_conn_csv(filepath, file_name):
         null_values=['', 'NA', 'null', 'NULL', '\\N'],
         truncate_ragged_lines=True,
     )
-    # Conservar solo columnas que nos interesan (si existen)
+    # Conservar solo columnas que nos interesan, y SIEMPRE todas: las que falten van vacías. Uber cambió las de
+    # Alemania el 28/10/2026 (fleet_name pasó a fleet_partner_uuid) y unir ficheros con columnas distintas falla
+    # ('schema lengths differ'). En España llegan todas, así que para ella no cambia nada.
     keep = [c for c in CONN_COLS if c in df.columns]
-    df = df.select(keep)
+    df = df.select(keep).with_columns([pl.lit(None, dtype=pl.Utf8).alias(c) for c in CONN_COLS if c not in keep])
+    df = df.select(CONN_COLS)
     # Normalizar tipos clave a texto para dedup estable
     for c in ['courier_uuid', 'status', 'start_time', 'end_time']:
         if c in df.columns:
@@ -455,8 +472,10 @@ def parse_rta_csv(filepath, file_name):
         null_values=['', 'NA', 'null', 'NULL', '\\N'],
         truncate_ragged_lines=True,
     )
+    # Siempre las mismas columnas (las que falten, vacías), como en parse_conn_csv.
     keep = [c for c in RTA_COLS if c in df.columns]
-    df = df.select(keep)
+    df = df.select(keep).with_columns([pl.lit(None, dtype=pl.Utf8).alias(c) for c in RTA_COLS if c not in keep])
+    df = df.select(RTA_COLS)
     df = df.with_columns(pl.lit(file_name).alias('rta_file'))
     return df
 
@@ -1161,6 +1180,10 @@ def sync_to_supabase(final: pl.DataFrame, ventana_dias: int = None, vaciadas: pl
     for r in registros:
         conteos[r['day']] = conteos.get(r['day'], 0) + 1
 
+    if PAIS != 'ES':
+        print(f'[sync_to_supabase] País {PAIS}: no se marcan días en pipeline_cargas (esa marca es la de España)')
+        return
+
     ahora = datetime.now(timezone.utc).isoformat()
     supabase.table('pipeline_cargas').upsert(
         [{'dia': dia, 'filas': n, 'cerrado_en': ahora} for dia, n in conteos.items()],
@@ -1554,13 +1577,18 @@ def main():
     print(f"\n✓ Parquet final: {SILVER_PARQUET} ({len(final):,} filas)")
 
     # --- Sincronizar el resultado a Supabase (reemplaza a la API Fleet Manager) ---
-    sync_to_supabase(final, vaciadas=vaciadas)
+    if SIN_SUPABASE:
+        print('[sync_to_supabase] SIN_SUPABASE=1: no se sube nada')
+    else:
+        sync_to_supabase(final, vaciadas=vaciadas)
 
     # --- Eventos por pedido para «Variables en Vivo» (no paran las métricas si fallan) ---
-    try:
-        sync_eventos_pedido()
-    except Exception as e:
-        print(f'::warning::[eventos] No se han podido subir los eventos por pedido: {e}')
+    # Solo España: Variables en Vivo no cuenta a los riders de Alemania.
+    if PAIS == 'ES' and not SIN_SUPABASE:
+        try:
+            sync_eventos_pedido()
+        except Exception as e:
+            print(f'::warning::[eventos] No se han podido subir los eventos por pedido: {e}')
 
     # --- Chequeo de integridad: una sola fila por (rider, día) ---
     dups = (final.with_columns(pl.col('datestr').dt.date().alias('_d'))
