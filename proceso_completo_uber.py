@@ -174,12 +174,44 @@ def podar_bronze(df, columna_fecha, etiqueta):
     return df
 
 
-def avisar_errores(etiqueta, errores, total):
+def csv_vacio(path):
+    """
+    Uber a veces sube una exportación SIN NADA (la de Alemania del 01/12/2026
+    12:25 pesaba 1 byte). No es un fichero roto ni faltan datos: se salta sin
+    contarlo como error. Como no entra en el bronce, la siguiente ejecución lo
+    vuelve a mirar por si Uber lo ha rellenado.
+    """
+    try:
+        if os.path.getsize(path) > 1024:
+            return False
+        with open(path, 'rb') as f:
+            return not f.read().replace(b'\xef\xbb\xbf', b'').strip()
+    except OSError:
+        return False
+
+
+def anotar_resumen(texto):
+    """Deja el aviso también en el resumen del run de GitHub, que es lo que se ve sin abrir el log."""
+    destino = os.environ.get('GITHUB_STEP_SUMMARY')
+    if destino:
+        with open(destino, 'a', encoding='utf-8') as f:
+            f.write(f'- {PAIS} · {texto}\n')
+
+
+def avisar_errores(etiqueta, errores, total, vacios=0):
     """
     Un CSV corrupto no debe pasar desapercibido: antes solo se imprimía el
     error y el run terminaba en verde con datos incompletos, que es el peor
     de los fallos posibles (nadie se entera hasta que faltan riders).
+
+    Los vacíos (csv_vacio) no cuentan: ni son error ni entran en el total.
     """
+    if vacios:
+        aviso = (f"[{etiqueta}] {vacios} fichero(s) de Uber vacíos: se saltan "
+                 "(no es un error; si Uber los rellena, la próxima ejecución los lee)")
+        print(f"⚠ {aviso}")
+        anotar_resumen(aviso)
+    total -= vacios
     if not errores:
         return
     print(f"[{etiqueta}] ⚠ {errores}/{total} ficheros fallaron al parsear")
@@ -312,8 +344,12 @@ def ingest_bronze_daily():
     print(f"[daily] Archivos nuevos a procesar: {len(nuevos)} (de {len(files)} en disco)")
 
     new_dfs = []
-    errores = 0
+    errores = vacios = 0
     for i, f in enumerate(nuevos, 1):
+        if csv_vacio(f['path']):
+            vacios += 1
+            print(f"  [{i}/{len(nuevos)}] {f['name']}: vacío, se salta")
+            continue
         try:
             df = parse_daily_csv(f['path'], f['name'], f['ts'])
             new_dfs.append(df)
@@ -321,7 +357,7 @@ def ingest_bronze_daily():
         except Exception as e:
             errores += 1
             print(f"  [{i}/{len(nuevos)}] {f['name']}: ERROR {e}")
-    avisar_errores('daily', errores, len(nuevos))
+    avisar_errores('daily', errores, len(nuevos), vacios)
 
     # Si no hay nada nuevo Y no hay nada que podar, NO se reescribe el parquet:
     # así conserva su fecha de modificación y rclone se salta la subida a Drive.
@@ -428,8 +464,12 @@ def ingest_bronze_connections():
         acumulado = acumulado.unique(subset=['courier_uuid', 'start_time', 'status'], keep='first')
         lote_actual = []
 
-    errores = 0
+    errores = vacios = 0
     for i, f in enumerate(nuevos, 1):
+        if csv_vacio(f['path']):
+            vacios += 1
+            print(f"  [{i}/{len(nuevos)}] {f['name']}: vacío, se salta")
+            continue
         try:
             df = parse_conn_csv(f['path'], f['name'])
             lote_actual.append(df)
@@ -440,7 +480,7 @@ def ingest_bronze_connections():
         if len(lote_actual) >= LOTE_TAMANO:
             volcar_lote()
     volcar_lote()
-    avisar_errores('conn', errores, len(nuevos))
+    avisar_errores('conn', errores, len(nuevos), vacios)
 
     if acumulado is None:
         return None
@@ -518,8 +558,12 @@ def ingest_bronze_rta():
         acumulado_rta = acumulado_rta.unique(subset=['offer_id'], keep='first')
         lote_actual_rta = []
 
-    errores = 0
+    errores = vacios = 0
     for i, f in enumerate(nuevos, 1):
+        if csv_vacio(f['path']):
+            vacios += 1
+            print(f"  [{i}/{len(nuevos)}] {f['name']}: vacío, se salta")
+            continue
         try:
             df = parse_rta_csv(f['path'], f['name'])
             lote_actual_rta.append(df)
@@ -529,7 +573,7 @@ def ingest_bronze_rta():
         if len(lote_actual_rta) >= LOTE_TAMANO:
             volcar_lote_rta()
     volcar_lote_rta()
-    avisar_errores('rta', errores, len(nuevos))
+    avisar_errores('rta', errores, len(nuevos), vacios)
 
     if acumulado_rta is None:
         return None
@@ -1216,12 +1260,16 @@ LATE_COLS = ['driver_uuid', 'delivery_trip_uuid', 'order_id', 'courier_accept_ti
 
 def _leer_csvs_eventos(carpeta, patron, columnas, etiqueta):
     """Une los CSV de una carpeta con las columnas pedidas y la fecha del fichero (para quedarse con el último)."""
-    frames, errores, total = [], 0, 0
+    frames, errores, total, vacios = [], 0, 0, 0
     for path in sorted(glob.glob(os.path.join(carpeta, '*.csv'))):
         name = os.path.basename(path)
         if not patron.search(name):
             continue
         total += 1
+        if csv_vacio(path):
+            vacios += 1
+            print(f'[{etiqueta}] {name}: vacío, se salta')
+            continue
         try:
             df = pl.read_csv(path, separator=detect_sep(path), infer_schema=False,
                              null_values=['', 'NA', 'null', 'NULL', '\\N'], truncate_ragged_lines=True)
@@ -1236,7 +1284,7 @@ def _leer_csvs_eventos(carpeta, patron, columnas, etiqueta):
             continue
         frames.append(df.select(columnas).with_columns(
             pl.lit(extract_ts(name) or datetime(1970, 1, 1)).alias('_ts_fichero')))
-    avisar_errores(etiqueta, errores, total)
+    avisar_errores(etiqueta, errores, total, vacios)
     return pl.concat(frames, how='vertical_relaxed') if frames else None
 
 
@@ -1321,12 +1369,16 @@ TRIPS_CANDIDATAS = {
 
 
 def _leer_csvs_trips():
-    frames, errores, total = [], 0, 0
+    frames, errores, total, vacios = [], 0, 0, 0
     for path in sorted(glob.glob(os.path.join(TRIPS_DIR, '*.csv'))):
         name = os.path.basename(path)
         if not TRIPS_PATTERN.search(name):
             continue
         total += 1
+        if csv_vacio(path):
+            vacios += 1
+            print(f'[trips] {name}: vacío, se salta')
+            continue
         try:
             df = pl.read_csv(path, separator=detect_sep(path), infer_schema=False,
                              null_values=['', 'NA', 'null', 'NULL', '\\N'], truncate_ragged_lines=True)
@@ -1346,7 +1398,7 @@ def _leer_csvs_trips():
         cols.append((pl.col('form_factor') if 'form_factor' in df.columns else pl.lit(None, dtype=pl.Utf8)).alias('form_factor'))
         cols += [(pl.col(c) if c in df.columns else pl.lit(None, dtype=pl.Utf8)).alias(c) for c in TRIPS_OPCIONALES]
         frames.append(df.select(cols).with_columns(pl.lit(extract_ts(name) or datetime(1970, 1, 1)).alias('_ts_fichero')))
-    avisar_errores('trips', errores, total)
+    avisar_errores('trips', errores, total, vacios)
     return pl.concat(frames, how='vertical_relaxed') if frames else None
 
 
